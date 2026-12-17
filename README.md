@@ -1,6 +1,6 @@
 # Monterey Bay orca sighting predictor
 
-Estimate the chance that Monterey Bay Whale Watch reports at least one orca on an operating day. The forecast uses the calendar date and historical sightings. It describes the day across reports from the operator.
+Estimate the chance that Monterey Bay Whale Watch reports at least one orca on an operating day. The calendar models use historical sighting rates. The optional short-range model adds recent reports and buoy measurements. It describes the day across reports from the operator.
 
 ## Run on Windows
 
@@ -55,7 +55,36 @@ logistic_percent = (100 * logistic).get()
 ```
 
 
-## Models and orca backtest
+## Short-range forecasts with XGBoost
+
+Use the local M1 extracts under `data/mbari/m1/*.csv` and the two sightings CSVs. Install these extra dependencies in a fresh environment after the CuPy setup above. The existing local project environment already has them.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install xgboost==3.4.1 scipy tzdata
+.\.venv\Scripts\python.exe orca_predict.py --xgboost --evaluate
+.\.venv\Scripts\python.exe orca_predict.py --xgboost 2026-12-08 --species orca
+```
+
+The trees start with month and day of year. They use yesterday's target sighting status, the number of reporting days in the previous seven calendar days, and the fraction of those days reporting the target, gray whales and humpbacks. Unknown days stay out of the fractions. For example, two orca sightings on separate days among four reporting days give a rate of 0.5.
+
+[Feature preparation](recent_features.py) converts M1 timestamps to Monterey time and selects the one-meter sensor. It keeps passing quality flags and applies broad plausibility filters (temperature between 0 and 30 °C, practical salinity between 0 and 45). Each daily mean weights sampled hours equally and requires 18 distinct local hours. The model uses yesterday's temperature and salinity and the change in temperature from seven days earlier. Missing values follow a branch learned by each tree. The CLI falls back to calendar forecasts when the requested date exceeds the available temperature or recent reporting window.
+
+The CPU model fits 60 shallow trees of depth two with a learning rate of 0.05. Each tree adjusts the previous estimate to reduce binary log loss. The comparison also trains the same trees without the three ocean features to measure their contribution.
+
+### Orca backtest with recent reports
+
+Each year's model trains on preceding years. For each day being scored, the inputs include earlier reports from that year. This simulates a forecast updated each morning and assumes prior observations were available by then. The archive lacks publication timestamps, so real reporting delays could reduce performance. All four models score the same 281 days in 2025 and 303 days through December 7 in 2026.
+
+| Model | 2025 Brier | 2026 Brier | 2025 log loss | 2026 log loss |
+|---|---:|---:|---:|---:|
+| Monthly baseline | 0.120883 | 0.171649 | 0.400113 | 0.527750 |
+| Seasonal logistic regression | 0.122599 | 0.180571 | 0.407922 | 0.557952 |
+| XGBoost with recent sightings and M1 | 0.118063 | 0.160767 | 0.395838 | 0.494064 |
+| XGBoost with recent sightings only | 0.117554 | 0.160585 | 0.393928 | 0.493095 |
+
+Lower scores are better for both metrics. XGBoost improved on the calendar models in both years. The M1 features added no measurable improvement in this run. In 2026 the full model predicted 16.6% on average and the observed rate was 22.4%.
+
+## Calendar models and orca backtest
 
 The CSVs are joined by report ID and combined into one binary outcome per reported date from 2022 onward. Orca and killer whale labels count as positives regardless of the animal count. Dates without an eligible sightings report are left out. See the [data notes](data/README.md) for source details.
 
@@ -108,3 +137,11 @@ The gradient measures how the loss changes as each coefficient moves. The Hessia
 The backtest uses the **Brier score**, the average of `(probability - outcome) ** 2` on held-out dates. A 20% prediction costs 0.04 on a negative day and 0.64 on a positive day. Averaging across many dates gives a comparison of probability forecasts.
 
 The logistic curve's single seasonal peak is a modeling assumption. The monthly baseline can assign high probabilities to several separate months. The held-out results above show which of these two fits gave better forecasts on this dataset.
+
+## Data acknowledgments
+
+Meteorological data were collected and made freely available by NOAA/NDBC, station 46042. [NOAA NDBC archive](https://dods.ndbc.noaa.gov/thredds/catalog/data/stdmet/46042/catalog.html)
+
+Whale sightings originate from Monterey Bay Whale Watch. Killer whale identifications are credited to the California Killer Whale Project where noted in the source. The archive requests permission for reuse. [Monterey Bay Whale Watch](https://montereybaywhalewatch.com/sightings/) · [California Killer Whale Project](https://www.californiakillerwhaleproject.org/)
+
+The [M1 buoy data](https://www.cencoos.org/observations/sensor-platforms/buoys/m1-buoy-data-plots-last-7-days/) are provided by the Monterey Bay Aquarium Research Institute (MBARI) through the Central and Northern California Ocean Observing System (CeNCOOS). In accordance with the source page, we acknowledge Francisco Chavez and MBARI. The optional XGBoost model uses these M1 observations.
