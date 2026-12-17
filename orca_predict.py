@@ -2,10 +2,11 @@
 import argparse
 import calendar
 import csv
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 import re
 
+import numpy as np
 import cupy as cp
 from cupyx.scipy.special import expit
 
@@ -141,6 +142,54 @@ def compare(records, show_scores):
     return selected
 
 
+def compare_recent(records, species, target, show_scores):
+    from recent_features import boosted_predictions, daily_ocean, feature_row
+
+    reports = daily_species(DATA)
+    ocean = daily_ocean(DATA / "mbari" / "m1")
+    features = {day: feature_row(day, species, reports, ocean) for day in reports}
+    names = (*MODEL_NAMES, "XGBoost + sightings + M1", "XGBoost + sightings only")
+    if show_scores:
+        for year in (2025, 2026):
+            train = [(day, seen) for day, seen in records if day.year < year]
+            held_out = [(day, seen) for day, seen in records if day.year == year]
+            if not train or not held_out:
+                raise ValueError(f"Need both training and evaluation dates for {year}.")
+            days, labels = zip(*held_out)
+            y = np.asarray(labels, dtype=float)
+            baseline, logistic = predict(fit_models(train), days)
+            estimates = [
+                baseline.get(), logistic.get(),
+                boosted_predictions(train, days, features),
+                boosted_predictions(train, days, features, include_ocean=False),
+            ]
+            print(f"\n{year} through {days[-1]} | {len(days)} days | observed {y.mean():.1%}")
+            print(f"{'Model':<32} {'Brier':>10} {'Log loss':>10} {'Mean forecast':>15}")
+            for name, values in zip(names, estimates):
+                p = np.clip(values.astype(float), 1e-12, 1 - 1e-12)
+                brier = np.mean((values - y) ** 2)
+                loss = -np.mean(y * np.log(p) + (1 - y) * np.log1p(-p))
+                print(f"{name:<32} {brier:>10.6f} {loss:>10.6f} {p.mean():>14.1%}")
+    if target is None:
+        return
+
+    training = [(day, seen) for day, seen in records if day < target]
+    if not training:
+        raise ValueError("No training reports before this date.")
+    features[target] = feature_row(target, species, reports, ocean)
+    monthly, logistic = predict(fit_models(training), [target])
+    print(f"{target} | Daily reported sighting probability ({species})")
+    print(f"  Monthly baseline: {monthly.item():.1%}")
+    print(f"  Seasonal logistic regression: {logistic.item():.1%}")
+    if target > max(ocean[0]) + timedelta(days=1) or target > max(reports) + timedelta(days=7):
+        print("  XGBoost unavailable. Refresh M1 and sightings data for this forecast date.")
+        return
+    if np.isnan(features[target]).any():
+        print("  Some recent inputs are missing. XGBoost uses learned defaults for them.")
+    probability = boosted_predictions(training, [target], features)[0]
+    print(f"  XGBoost + sightings + M1: {probability:.1%}")
+
+
 def parse_date(value):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         raise ValueError("Enter a date as YYYY-MM-DD.")
@@ -153,6 +202,8 @@ def main():
     parser.add_argument("--evaluate", action="store_true", help="show held-out Brier scores")
     parser.add_argument("--species", default="orca", help="animal label (default: orca)")
     parser.add_argument("--list-species", action="store_true", help="show available animal labels")
+    parser.add_argument("--xgboost", action="store_true",
+                        help="include prior-day M1 and recent reports in a short-range forecast")
     args = parser.parse_args()
     try:
         if args.list_species:
@@ -162,6 +213,9 @@ def main():
         if target is None and not args.evaluate:
             target = parse_date(input("Enter a date (YYYY-MM-DD): ").strip())
         records = daily_outcomes(DATA, args.species)
+        if args.xgboost:
+            compare_recent(records, normalize_species(args.species), target, args.evaluate)
+            return
         selected = compare(records, show_scores=args.evaluate)
         if target is not None:
             predictions = predict(fit_models(records), [target])
@@ -169,7 +223,7 @@ def main():
             for index, (name, probability) in enumerate(zip(MODEL_NAMES, predictions)):
                 default = " (selected)" if index == selected else ""
                 print(f"  {name}{default}: {probability.item():.1%}")
-    except (EOFError, OSError, ValueError, RuntimeError) as error:
+    except (EOFError, ImportError, OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")
 
 
