@@ -87,14 +87,17 @@ def fit_models(records):
         cp.bincount(months, minlength=12) + 2
     )
 
-    # Newton iterations for binomial log loss with an L2 penalty of 1
-    # on the seasonal coefficients. Leave the intercept unpenalized.
-    x = season_features(days)
+    return monthly, fit_logistic(season_features(days), y)
+
+
+def fit_logistic(x, y):
+    """Newton iterations with unit L2 penalty except on the first (bias) column."""
     positives = y.sum()
-    coefficients = cp.zeros(3, dtype=cp.float64)
-    coefficients[0] = cp.log((positives + 0.5) / (len(days) - positives + 0.5))
-    penalty = cp.asarray([0.0, 1.0, 1.0])
-    if 0 < positives.item() < len(days):
+    coefficients = cp.zeros(x.shape[1], dtype=cp.float64)
+    coefficients[0] = cp.log((positives + 0.5) / (len(y) - positives + 0.5))
+    penalty = cp.ones_like(coefficients)
+    penalty[0] = 0
+    if 0 < positives.item() < len(y):
         for _ in range(50):
             probabilities = expit(x @ coefficients)
             gradient = x.T @ (probabilities - y) + penalty * coefficients
@@ -105,8 +108,8 @@ def fit_models(records):
             if cp.max(cp.abs(step)).item() < 1e-9:
                 break
         else:
-            raise RuntimeError("Seasonal logistic regression did not converge.")
-    return monthly, coefficients
+            raise RuntimeError("Logistic regression did not converge.")
+    return coefficients
 
 
 def predict(models, days):
@@ -163,13 +166,7 @@ def compare_recent(records, species, target, show_scores):
                 boosted_predictions(train, days, features),
                 boosted_predictions(train, days, features, include_ocean=False),
             ]
-            print(f"\n{year} through {days[-1]} | {len(days)} days | observed {y.mean():.1%}")
-            print(f"{'Model':<32} {'Brier':>10} {'Log loss':>10} {'Mean forecast':>15}")
-            for name, values in zip(names, estimates):
-                p = np.clip(values.astype(float), 1e-12, 1 - 1e-12)
-                brier = np.mean((values - y) ** 2)
-                loss = -np.mean(y * np.log(p) + (1 - y) * np.log1p(-p))
-                print(f"{name:<32} {brier:>10.6f} {loss:>10.6f} {p.mean():>14.1%}")
+            print_scores(f"{year} through {days[-1]}", y, dict(zip(names, estimates)))
     if target is None:
         return
 
@@ -190,6 +187,65 @@ def compare_recent(records, species, target, show_scores):
     print(f"  XGBoost + sightings + M1: {probability:.1%}")
 
 
+def matched_predictions(train, days, blocks):
+    """Use exactly the same feature matrices for both learners within each fold."""
+    from recent_features import fit_boosted, prepare_block
+
+    train_days, labels = zip(*train)
+    x = season_features(train_days).get()
+    test = season_features(days).get()
+    baseline, seasonal = predict(fit_models(train), days)
+    estimates = {"Monthly baseline": baseline.get()}
+    for index, name in enumerate(("Season", "Season + sightings", "Season + sightings + M1")):
+        if index:
+            a, b = prepare_block(
+                np.asarray([blocks[d][index - 1] for d in train_days], dtype=float),
+                np.asarray([blocks[d][index - 1] for d in days], dtype=float),
+            )
+            x = np.column_stack((x, a))
+            test = np.column_stack((test, b))
+            coef = fit_logistic(cp.asarray(x), cp.asarray(labels, dtype=cp.float64))
+            logistic = expit(cp.asarray(test) @ coef)
+        else:
+            logistic = seasonal
+        estimates[f"{name} / logistic"] = logistic.get()
+        estimates[f"{name} / XGBoost"] = fit_boosted(x, labels, test)
+    return estimates
+
+
+def print_scores(title, y, estimates):
+    print(f"\n{title} | {len(y)} days | observed {y.mean():.1%}")
+    print(f"{'Model':<36} {'Brier':>10} {'Log loss':>10} {'Mean forecast':>15}")
+    for name, values in estimates.items():
+        p = np.clip(values.astype(float), 1e-12, 1 - 1e-12)
+        brier = np.mean((values - y) ** 2)
+        loss = -np.mean(y * np.log(p) + (1 - y) * np.log1p(-p))
+        print(f"{name:<36} {brier:>10.6f} {loss:>10.6f} {p.mean():>14.1%}")
+
+
+def compare_features(records, species):
+    from recent_features import daily_ocean, feature_blocks
+
+    years = sorted({day.year for day, _ in records})
+    if len(years) < 2:
+        raise ValueError("Need at least two years of reports.")
+    reports = daily_species(DATA)
+    ocean = daily_ocean(DATA / "mbari" / "m1")
+    blocks = {d: feature_blocks(d, species, reports, ocean) for d, _ in records}
+    outcomes, folds = [], []
+    print(f"Annual walk-forward comparison for {species}")
+    for year in years[1:]:
+        train = [(d, seen) for d, seen in records if d.year < year]
+        days, labels = zip(*[(d, seen) for d, seen in records if d.year == year])
+        y = np.asarray(labels, dtype=float)
+        estimates = matched_predictions(train, days, blocks)
+        print_scores(f"{year} through {days[-1]}", y, estimates)
+        outcomes.append(y)
+        folds.append(estimates)
+    pooled = {key: np.concatenate([fold[key] for fold in folds]) for key in folds[0]}
+    print_scores("All evaluation days", np.concatenate(outcomes), pooled)
+
+
 def parse_date(value):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         raise ValueError("Enter a date as YYYY-MM-DD.")
@@ -200,6 +256,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("date", nargs="?", help="forecast date as YYYY-MM-DD")
     parser.add_argument("--evaluate", action="store_true", help="show held-out Brier scores")
+    parser.add_argument("--compare-features", action="store_true",
+                        help="backtest logistic regression and XGBoost with matched inputs")
     parser.add_argument("--species", default="orca", help="animal label (default: orca)")
     parser.add_argument("--list-species", action="store_true", help="show available animal labels")
     parser.add_argument("--xgboost", action="store_true",
@@ -210,9 +268,14 @@ def main():
             print("\n".join(available_species(daily_species(DATA))))
             return
         target = parse_date(args.date) if args.date is not None else None
-        if target is None and not args.evaluate:
+        if args.compare_features and (target or args.xgboost):
+            parser.error("Use --compare-features separately from date forecasts and --xgboost.")
+        if target is None and not (args.evaluate or args.compare_features):
             target = parse_date(input("Enter a date (YYYY-MM-DD): ").strip())
         records = daily_outcomes(DATA, args.species)
+        if args.compare_features:
+            compare_features(records, normalize_species(args.species))
+            return
         if args.xgboost:
             compare_recent(records, normalize_species(args.species), target, args.evaluate)
             return

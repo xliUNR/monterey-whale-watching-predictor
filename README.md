@@ -2,6 +2,10 @@
 
 Estimate the chance that Monterey Bay Whale Watch reports at least one orca on an operating day. The calendar models use historical sighting rates. The optional short-range model adds recent reports and buoy measurements. It describes the day across reports from the operator.
 
+## Why logistic regression?
+
+For next-day orca forecasts, we recommend **logistic regression with seasonality and recent sightings**. It had the lowest average error across 1,188 evaluation days and can run without buoy data. See the [model comparison and reasoning](MODEL_CHOICE.md) for the results and how this recommendation differs from the current CLI default.
+
 ## Run on Windows
 
 From the repository directory, use the local Python environment if it is already set up. Otherwise, create one with Python 3.12 and install CuPy for your CUDA version. This example uses CUDA 13 and includes the CUDA libraries.
@@ -71,7 +75,60 @@ The trees start with month and day of year. They use yesterday's target sighting
 
 The CPU model fits 60 shallow trees of depth two with a learning rate of 0.05. Each tree adjusts the previous estimate to reduce binary log loss. The comparison also trains the same trees without the three ocean features to measure their contribution.
 
-### Orca backtest with recent reports
+### Feature engineering and a fair model comparison
+
+Feature engineering turns raw observations into inputs a model can use. Think of a
+function that runs each morning and returns one row for the forecast date. Suppose
+five of the past seven days had reports, two mentioned orcas, and yesterday had
+no report. The row includes these values.
+
+```python
+reported_days_7d = 5
+orca_rate_7d = 2 / 5
+orca_yesterday = float("nan")  # unknown
+```
+
+The 40% rate describes recent history. The model learns how much that rate
+should change today's probability. Today's orca report is the answer used
+to score the forecast. Including it in the inputs would leak the answer.
+
+Run the paired comparison with the same dependencies and local data as above.
+
+```powershell
+.\.venv\Scripts\python.exe orca_predict.py --compare-features --species orca
+```
+
+Both algorithms get the same columns at each step.
+
+1. **Season** uses sine and cosine to place the date on a circle so December 31 and January 1 are neighbors.
+2. **Add sightings** using yesterday's target sighting, the number of reported days in the prior seven calendar days, and the fraction of those days mentioning the selected species, gray whales and humpbacks. Each species appears once.
+3. **Add M1** using yesterday's temperature, its change from a week earlier and yesterday's salinity.
+
+For the added columns, [prepare_block](recent_features.py) subtracts the training
+mean and divides by the training standard deviation, using 1 for a zero spread.
+Missing inputs get a zero after scaling and a separate missing flag. This gives
+both learners the same representation. The original `--xgboost` command below
+uses month and day of year and lets trees handle missing values directly.
+
+The first fit uses 2022 to predict 2023. Each January the training set expands
+to include the previous year. Inputs update daily using earlier observations,
+assuming they were available the next morning. The archive lacks publication
+times. These are retrospective one-day forecasts on reported days.
+
+| Inputs | Logistic Brier | XGBoost Brier | Logistic log loss | XGBoost log loss |
+|---|---:|---:|---:|---:|
+| Season | 0.143653 | 0.141057 | 0.465129 | 0.457692 |
+| Season + sightings | **0.131768** | 0.134595 | **0.426610** | 0.435812 |
+| Season + sightings + M1 | 0.132815 | 0.134665 | 0.428365 | 0.436439 |
+
+These orca scores weight each of the 1,188 evaluation days equally from 2023
+through December 7, 2026. The monthly baseline scored 0.142705 Brier and
+0.460256 log loss. Lower is better. Recent sightings improved both algorithms
+in every year. M1 helped logistic regression in 2026 (0.155132 to 0.154318
+Brier), but the advantage did not hold across all years. These comparisons
+inform model selection. Future reports will provide a fresh test.
+
+### Original orca backtest with recent reports
 
 Each year's model trains on preceding years. For each day being scored, the inputs include earlier reports from that year. This simulates a forecast updated each morning and assumes prior observations were available by then. The archive lacks publication timestamps, so real reporting delays could reduce performance. All four models score the same 281 days in 2025 and 303 days through December 7 in 2026.
 
